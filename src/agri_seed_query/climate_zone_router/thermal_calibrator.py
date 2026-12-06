@@ -14,9 +14,11 @@ from agri_seed_query.dialect_token_mapper.contracts import NormalizedQueryView
 from .contracts import (
     CalibratedCandidateScore,
     ClimateRoutingDecision,
+    ProvinceResolution,
     RoutingStatus,
     ThermalZoneSpec,
 )
+from .province_resolver import ProvinceResolverEngine
 
 
 def parse_thermal_zones(policy: dict[str, Any]) -> dict[str, ThermalZoneSpec]:
@@ -68,6 +70,11 @@ class ThermalCalibratorEngine:
         self.max_entropy = float(temp_cfg.get("max_predictive_entropy", 1.25))
         self.max_gdd_mismatch_c = float(temp_cfg.get("max_gdd_mismatch_c", 420.0))
         self.zones = parse_thermal_zones(policy)
+        self._province_resolver = ProvinceResolverEngine(policy, self.zones)
+
+    def resolve_province(self, province: str, requested_zone: str | None = None) -> ProvinceResolution:
+        """裁定来单省份的规范化结果与未知产区处置口径（含判别依据）。"""
+        return self._province_resolver.resolve(province=province, requested_zone=requested_zone)
 
     def resolve_zone(self, province: str, requested_zone: str | None = None) -> ThermalZoneSpec:
         """优先按显式积温带查找，缺失时按省份反查最匹配种植区。"""
@@ -135,9 +142,18 @@ class ThermalCalibratorEngine:
         requested_zone: str | None,
         matched_approval_codes: Sequence[str],
         temperature_override: float | None = None,
+        province_resolution: ProvinceResolution | None = None,
     ) -> ClimateRoutingDecision:
         """执行温度校准评分并判定是否触发 OOD 拒识。"""
-        zone = self.resolve_zone(province=province, requested_zone=requested_zone)
+        resolution = province_resolution or self.resolve_province(
+            province=province, requested_zone=requested_zone
+        )
+        zone = self.zones.get(resolution.zone_id) or self.resolve_zone(
+            province=province, requested_zone=requested_zone
+        )
+        # 合规与评分统一使用裁定后的规范化省份（错写/别名归一，偏远借用保守口径）
+        eval_province = resolution.normalized_province
+        resolution_dict = resolution.to_dict()
         temp = self.temperature if temperature_override is None else float(temperature_override)
         matched_set = set(matched_approval_codes)
 
@@ -160,6 +176,7 @@ class ThermalCalibratorEngine:
                 max_gdd_gap_c=0.0,
                 ranked_candidates=(),
                 rejection_reasons=("查询未命中任何审定品种或已知农艺性状，触发未知黑话 OOD 拒识",),
+                province_resolution=resolution_dict,
             )
 
         # 若明确命中了某个品种，将其纳入重点候选并连同同作物候选构成校准竞争池
@@ -177,7 +194,7 @@ class ThermalCalibratorEngine:
             logit, gdd_gap, zone_ok, prov_ok = self._score_candidate_logit(
                 variety=variety,
                 zone=zone,
-                province=province,
+                province=eval_province,
                 query_view=query_view,
                 explicit_match_codes=matched_set,
             )
@@ -221,6 +238,7 @@ class ThermalCalibratorEngine:
                 max_gdd_gap_c=0.0,
                 ranked_candidates=(),
                 rejection_reasons=("候选池为空，触发 OOD 拒识",),
+                province_resolution=resolution_dict,
             )
 
         reasons: list[str] = []
@@ -240,6 +258,7 @@ class ThermalCalibratorEngine:
                 max_gdd_gap_c=top_cand.gdd_gap_c,
                 ranked_candidates=tuple(candidates[:5]),
                 rejection_reasons=tuple(reasons),
+                province_resolution=resolution_dict,
             )
 
         if (
@@ -262,6 +281,7 @@ class ThermalCalibratorEngine:
                 max_gdd_gap_c=top_cand.gdd_gap_c,
                 ranked_candidates=tuple(candidates[:5]),
                 rejection_reasons=tuple(reasons),
+                province_resolution=resolution_dict,
             )
 
         return ClimateRoutingDecision(
@@ -275,4 +295,5 @@ class ThermalCalibratorEngine:
             max_gdd_gap_c=top_cand.gdd_gap_c,
             ranked_candidates=tuple(candidates[:5]),
             rejection_reasons=(),
+            province_resolution=resolution_dict,
         )

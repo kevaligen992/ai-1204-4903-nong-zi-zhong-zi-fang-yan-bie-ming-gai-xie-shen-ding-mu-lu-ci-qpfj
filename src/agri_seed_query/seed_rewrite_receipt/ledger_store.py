@@ -36,32 +36,83 @@ def make_receipt_id(
     return f"RCPT-{digest}"
 
 
+def make_idempotency_key(
+    query_id: str,
+    raw_query: str,
+    province: str,
+    thermal_zone: str,
+    edition_fingerprint: str,
+) -> str:
+    """生成来单幂等键：同单号同请求内容跨秒重试命中同一键，不重复落账。"""
+    content = f"{raw_query}|{province}|{thermal_zone}|{edition_fingerprint}"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16].upper()
+    return f"{query_id}|{digest}"
+
+
+# 目录版本生命周期 -> 存证有效性标注口径（回查时显式交代，不改写历史凭证本体）
+EDITION_STATE_VALIDITY: dict[str, tuple[str, str]] = {
+    "ACTIVE": ("VALID", "凭证所依据的审定目录版本当前仍在生效。"),
+    "CANARY": ("VALID", "凭证所依据的审定目录版本当前处于灰度生效中。"),
+    "STAGED": ("VALID", "凭证所依据的审定目录版本已轮换下线，属正常版本更替，凭证作为历史决策记录仍有效。"),
+    "ROLLED_BACK": (
+        "INVALIDATED_CATALOG_ROLLBACK",
+        "凭证所依据的审定目录版本已被回退（ROLLED_BACK），该历史存证显式标记为失效，不得作为推广依据。",
+    ),
+    "QUARANTINED": (
+        "INVALIDATED_CATALOG_QUARANTINED",
+        "凭证所依据的审定目录版本已被隔离（QUARANTINED），该历史存证显式标记为失效，不得作为推广依据。",
+    ),
+}
+
+MISSING_EDITION_VALIDITY: tuple[str, str] = (
+    "INVALIDATED_EDITION_MISSING",
+    "凭证所依据的审定目录版本记录缺失，历史存证显式标记为失效。",
+)
+
+
+def annotate_validity(receipt_dict: dict[str, Any], edition_state: str | None) -> dict[str, Any]:
+    """按目录版本当前状态为回查凭证附加显式有效性标注（回退/隔离即失效）。"""
+    validity, note = EDITION_STATE_VALIDITY.get(
+        str(edition_state or ""), MISSING_EDITION_VALIDITY
+    )
+    annotated = dict(receipt_dict)
+    annotated["edition_state"] = edition_state if edition_state else "MISSING"
+    annotated["evidence_validity"] = validity
+    annotated["validity_note"] = note
+    return annotated
+
+
 class ReceiptLedgerStore:
     """将改写方案与禁推阻断凭证写入 SQLite WAL，并支持原子 JSON 审计导出。"""
 
     def __init__(self, store: CatalogSQLiteStore) -> None:
         self._store = store
 
-    def save_receipt(self, receipt: SeedRewriteReceipt) -> SeedRewriteReceipt:
-        """持久化单条凭证至 SQLite WAL 表。"""
+    def save_receipt(
+        self,
+        receipt: SeedRewriteReceipt,
+        idempotency_key: str,
+    ) -> tuple[SeedRewriteReceipt, bool]:
+        """持久化单条凭证至 SQLite WAL 表。
+
+        幂等口径：``idempotency_key`` 冲突（同单号同内容跨秒重试）时不覆盖、
+        不重复落账，直接回读已存凭证返回；凭证落账后不可改写。
+        返回 ``(凭证, 是否新落账)``。
+        """
         payload = receipt.to_dict()
         blocked_count = len(receipt.shield_summary.get("blocked_verdicts", []))
         expansion_count = len(receipt.expansions)
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
         with self._store.connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO seed_rewrite_receipts (
                     receipt_id, query_id, raw_query, province, thermal_zone,
                     edition_id, edition_fingerprint, verdict_status,
-                    blocked_count, expansion_count, receipt_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(receipt_id) DO UPDATE SET
-                    verdict_status = excluded.verdict_status,
-                    blocked_count = excluded.blocked_count,
-                    expansion_count = excluded.expansion_count,
-                    receipt_json = excluded.receipt_json
+                    blocked_count, expansion_count, receipt_json, idempotency_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO NOTHING
                 """,
                 (
                     receipt.receipt_id,
@@ -75,10 +126,40 @@ class ReceiptLedgerStore:
                     blocked_count,
                     expansion_count,
                     serialized,
+                    idempotency_key,
                     receipt.created_at,
                 ),
             )
-        return receipt
+            if cursor.rowcount == 1:
+                return receipt, True
+            row = conn.execute(
+                "SELECT receipt_json FROM seed_rewrite_receipts WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        if row is None:  # 理论上不可达：唯一索引保证冲突行存在
+            raise RuntimeError(f"幂等键冲突但回读失败：{idempotency_key}")
+        return self._deserialize_receipt(json.loads(str(row["receipt_json"]))), False
+
+    def fetch_edition_states(self, edition_ids: list[str] | tuple[str, ...]) -> dict[str, str]:
+        """批量回查凭证所依据目录版本的当前生命周期状态（core 同库表联结）。"""
+        unique_ids = sorted({str(e) for e in edition_ids if e})
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._store.connect() as conn:
+            rows = conn.execute(
+                f"SELECT edition_id, state FROM catalog_editions WHERE edition_id IN ({placeholders})",
+                tuple(unique_ids),
+            ).fetchall()
+        return {str(row["edition_id"]): str(row["state"]) for row in rows}
+
+    def annotate_receipt_views(self, receipts: list[SeedRewriteReceipt]) -> list[dict[str, Any]]:
+        """为回查结果批量附加目录回退/隔离失效标注。"""
+        states = self.fetch_edition_states([r.edition_id for r in receipts])
+        return [
+            annotate_validity(r.to_dict(), states.get(r.edition_id))
+            for r in receipts
+        ]
 
     def get_receipt(self, receipt_id: str) -> SeedRewriteReceipt | None:
         """按凭证编号精确查询单条审计凭证。"""
@@ -148,7 +229,7 @@ class ReceiptLedgerStore:
         target_path: str | Path,
         query_filter: ReceiptQueryFilter | None = None,
     ) -> dict[str, Any]:
-        """以原子写入方式导出带统计摘要的 JSON 审计台账快照。"""
+        """以原子写入方式导出带统计摘要与失效标注的 JSON 审计台账快照。"""
         flt = query_filter or ReceiptQueryFilter(limit=200)
         receipts = self.query_receipts(flt)
         stats = self.compute_stats()
@@ -156,7 +237,7 @@ class ReceiptLedgerStore:
             "exported_at": _utc_now_iso(),
             "filter": flt.to_dict(),
             "stats": stats.to_dict(),
-            "receipts": [r.to_dict() for r in receipts],
+            "receipts": self.annotate_receipt_views(receipts),
         }
         written = atomic_write_json(target_path, snapshot_payload)
         return {
@@ -185,4 +266,5 @@ class ReceiptLedgerStore:
             blocking_notice=str(raw.get("blocking_notice", "")),
             created_at=str(raw["created_at"]),
             audit_tags=tuple(str(t) for t in raw.get("audit_tags", ())),
+            province_resolution=dict(raw.get("province_resolution", {})),
         )

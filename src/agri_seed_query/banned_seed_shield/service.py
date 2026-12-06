@@ -76,8 +76,13 @@ class BannedSeedShieldService:
         resolutions: Sequence[AliasResolutionResult] = (),
         relevant_codes: Sequence[str] | None = None,
         routing_key: str | None = None,
+        shield_provinces: Sequence[str] = (),
     ) -> ShieldAssessment:
-        """按当前生效审定目录与区域禁推优先级，输出阻断单与允许列表。"""
+        """按当前生效审定目录与区域禁推优先级，输出阻断单与允许列表。
+
+        ``shield_provinces`` 非空时进入保守并集口径（未知/偏远产区借用规则），
+        省级禁推按借用积温带全部省份并集强制执行。
+        """
         active_snapshot = snapshot
         if active_snapshot is None:
             if self._catalog_service is None:
@@ -91,6 +96,7 @@ class BannedSeedShieldService:
             thermal_zone=thermal_zone,
             resolutions=resolutions,
             relevant_codes=relevant_codes,
+            shield_provinces=shield_provinces,
         )
 
     def evaluate_batch_metrics(

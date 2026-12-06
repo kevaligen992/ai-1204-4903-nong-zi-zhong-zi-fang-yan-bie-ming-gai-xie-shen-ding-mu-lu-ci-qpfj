@@ -8,7 +8,7 @@ from agri_seed_query.approval_catalog_ver.contracts import CatalogEditionSnapsho
 from agri_seed_query.core import load_policy_config
 from agri_seed_query.dialect_token_mapper.contracts import NormalizedQueryView
 
-from .contracts import ClimateRoutingDecision, ThermalZoneSpec
+from .contracts import ClimateRoutingDecision, ProvinceResolution, ThermalZoneSpec
 from .thermal_calibrator import (
     ThermalCalibratorEngine,
     shannon_entropy,
@@ -35,6 +35,10 @@ class ClimateZoneRouterService:
         """解析目标省份或显式代码对应的积温带。"""
         return self._engine.resolve_zone(province=province, requested_zone=requested_zone)
 
+    def resolve_province(self, province: str, requested_zone: str | None = None) -> ProvinceResolution:
+        """裁定来单省份：规范化、偏远/错写归一与未知产区保守处置口径。"""
+        return self._engine.resolve_province(province=province, requested_zone=requested_zone)
+
     def route_and_calibrate(
         self,
         query_view: NormalizedQueryView,
@@ -43,6 +47,7 @@ class ClimateZoneRouterService:
         requested_zone: str | None = None,
         matched_approval_codes: Sequence[str] = (),
         temperature_override: float | None = None,
+        province_resolution: ProvinceResolution | None = None,
     ) -> ClimateRoutingDecision:
         """计算候选品种在目标种植区的温度校准概率并给出 OOD 拒识结论。"""
         return self._engine.evaluate_routing(
@@ -52,6 +57,7 @@ class ClimateZoneRouterService:
             requested_zone=requested_zone,
             matched_approval_codes=matched_approval_codes,
             temperature_override=temperature_override,
+            province_resolution=province_resolution,
         )
 
     def calibrate_raw_logits(

@@ -92,6 +92,7 @@ class ShieldAssessment:
     all_verdicts: tuple[VarietyShieldVerdict, ...]
     eval_metrics: EmptySafeEvalMetrics
     advisory_message: str = ""
+    enforcement_mode: str = "STANDARD"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,4 +105,5 @@ class ShieldAssessment:
             "all_verdicts": [v.to_dict() for v in self.all_verdicts],
             "eval_metrics": self.eval_metrics.to_dict(),
             "advisory_message": self.advisory_message,
+            "enforcement_mode": self.enforcement_mode,
         }

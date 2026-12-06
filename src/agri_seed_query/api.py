@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -100,17 +101,23 @@ class SeedQueryRuntime:
         raw_query: str,
         province: str,
         thermal_zone: str | None = None,
-        query_id: str = "Q-ADHOC",
+        query_id: str | None = None,
         routing_key: str | None = None,
         alpha_override: float | None = None,
     ) -> dict[str, Any]:
         """执行 M1 -> M3 -> M2 -> M4 -> M5 -> M6 -> M7 端到端改写与阻断流水线。"""
+        # 未显式给出单号时生成唯一单号，保证同秒并发来单存证各自独立
+        effective_query_id = (
+            str(query_id).strip() if query_id and str(query_id).strip()
+            else f"Q-ADHOC-{uuid.uuid4().hex[:12].upper()}"
+        )
+
         # M1: 方言切分与原文字符偏移标准化
         query_view = self.dialect_mapper.parse_query(raw_query)
         span_evidence = self.dialect_mapper.extract_span_evidence(query_view)
 
         # M3: 读取当前生效审定目录版本快照（支持灰度路由与指纹验证）
-        snapshot = self.catalog_service.get_active_edition(routing_key=routing_key or query_id)
+        snapshot = self.catalog_service.get_active_edition(routing_key=routing_key or effective_query_id)
 
         # M2: 基于生效版本构建别名等价类映射与替代链环检测
         mentions = list(query_view.variety_mentions)
@@ -130,6 +137,12 @@ class SeedQueryRuntime:
             if res.matched and res.approval_code and res.approval_code not in matched_codes:
                 matched_codes.append(res.approval_code)
 
+        # M4-前置：来单省份裁定（偏远/错写归一、未知产区借用主产区保守口径）
+        province_resolution = self.climate_router.resolve_province(
+            province=province,
+            requested_zone=thermal_zone,
+        )
+
         # M4: 积温带路由、温度缩放校准与 OOD 拒识
         routing = self.climate_router.route_and_calibrate(
             query_view=query_view,
@@ -137,6 +150,7 @@ class SeedQueryRuntime:
             province=province,
             requested_zone=thermal_zone,
             matched_approval_codes=matched_codes,
+            province_resolution=province_resolution,
         )
 
         # 确定进入合规拦截层的候选审定号集合
@@ -145,12 +159,14 @@ class SeedQueryRuntime:
             candidate_codes = [c.approval_code for c in routing.ranked_candidates[:3]]
 
         # M5: 跨区禁推/撤销审定显式优先级拦截与空命中安全评测
+        # 借用产区场景按借用带全部省份并集保守执行禁推，杜绝跨区禁推种误放
         shield = self.ban_shield.screen_candidates(
             candidate_codes=candidate_codes,
-            province=province,
+            province=province_resolution.normalized_province,
             thermal_zone=routing.resolved_zone_id,
             snapshot=snapshot,
             resolutions=resolutions,
+            shield_provinces=province_resolution.shield_provinces,
         )
 
         # M6: 带长度归一化、n-gram 阻塞与目录指纹缓存失效的束搜索改写扩展
@@ -162,9 +178,9 @@ class SeedQueryRuntime:
             alpha_override=alpha_override,
         )
 
-        # M7: 审定改写方案与禁推阻断凭证落盘 SQLite WAL
-        receipt = self.receipt_service.issue_and_record_receipt(
-            query_id=query_id,
+        # M7: 审定改写方案与禁推阻断凭证落盘 SQLite WAL（同单号重试幂等重放）
+        issued = self.receipt_service.issue_or_replay(
+            query_id=effective_query_id,
             query_view=query_view,
             snapshot=snapshot,
             resolutions=resolutions,
@@ -175,7 +191,9 @@ class SeedQueryRuntime:
         )
 
         return {
-            "receipt": receipt.to_dict(),
+            "receipt": issued.receipt.to_dict(),
+            "idempotent_replay": issued.replayed,
+            "province_resolution": province_resolution.to_dict(),
             "edition": snapshot.to_summary(),
             "lineage_summary": equiv_index.to_summary(),
             "alignment": query_view.alignment.to_dict(),
@@ -256,11 +274,15 @@ def dispatch(
             province = str(body.get("province", "")).strip()
             if not raw_query or not province:
                 return 400, {"error": "raw_query 与 province 为必填字段"}
+            # 未显式给出来单号时生成唯一单号：同秒并发来单存证各自独立、互不覆盖
+            query_id = str(body.get("query_id") or "").strip()
+            if not query_id:
+                query_id = f"Q-HTTP-{uuid.uuid4().hex[:12].upper()}"
             result = rt.rewrite_query(
                 raw_query=raw_query,
                 province=province,
                 thermal_zone=body.get("thermal_zone"),
-                query_id=str(body.get("query_id", "Q-HTTP")),
+                query_id=query_id,
                 routing_key=body.get("routing_key"),
             )
             return 200, result
@@ -270,7 +292,7 @@ def dispatch(
             province = query_params.get("province", [None])[0]
             status = query_params.get("verdict_status", [None])[0]
             limit = int(query_params.get("limit", ["20"])[0])
-            items = rt.receipt_service.list_receipts(
+            views = rt.receipt_service.list_receipt_views(
                 edition_id=edition_id,
                 province=province,
                 verdict_status=status,
@@ -278,15 +300,15 @@ def dispatch(
             )
             return 200, {
                 "stats": rt.receipt_service.ledger_stats().to_dict(),
-                "receipts": [r.to_dict() for r in items],
+                "receipts": views,
             }
 
         if verb == "GET" and clean_path.startswith("/api/receipts/"):
             receipt_id = clean_path.split("/api/receipts/", 1)[1].strip()
-            found = rt.receipt_service.get_receipt(receipt_id)
-            if found is None:
+            view = rt.receipt_service.get_receipt_view(receipt_id)
+            if view is None:
                 return 404, {"error": f"未找到凭证：{receipt_id}"}
-            return 200, {"receipt": found.to_dict()}
+            return 200, {"receipt": view}
 
         return 404, {"error": f"未定义路由：{verb} {clean_path}"}
     except FingerprintMismatchError as exc:

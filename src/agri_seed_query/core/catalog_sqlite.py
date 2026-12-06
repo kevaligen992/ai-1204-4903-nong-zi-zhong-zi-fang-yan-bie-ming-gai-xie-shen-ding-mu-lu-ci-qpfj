@@ -139,6 +139,7 @@ class CatalogSQLiteStore:
                     blocked_count INTEGER NOT NULL,
                     expansion_count INTEGER NOT NULL,
                     receipt_json TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
@@ -147,6 +148,33 @@ class CatalogSQLiteStore:
 
                 CREATE INDEX IF NOT EXISTS idx_receipts_status_province
                     ON seed_rewrite_receipts (verdict_status, province);
+                """
+            )
+        self._migrate_receipt_idempotency()
+
+    def _migrate_receipt_idempotency(self) -> None:
+        """为历史凭证表补齐幂等键列并建立唯一索引（同单号重试不重复落账）。"""
+        with self.connect() as conn:
+            cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(seed_rewrite_receipts)").fetchall()
+            }
+            if "idempotency_key" not in cols:
+                conn.execute(
+                    "ALTER TABLE seed_rewrite_receipts "
+                    "ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                """
+                UPDATE seed_rewrite_receipts
+                SET idempotency_key = query_id || '|legacy|' || edition_fingerprint
+                WHERE idempotency_key = ''
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_receipts_idempotency
+                    ON seed_rewrite_receipts (idempotency_key)
                 """
             )
 

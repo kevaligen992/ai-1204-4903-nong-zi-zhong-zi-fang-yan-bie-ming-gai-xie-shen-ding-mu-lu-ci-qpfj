@@ -125,12 +125,19 @@ class WithdrawalGuardEngine:
         approval_code: str,
         province: str,
         thermal_zone: str,
+        shield_provinces: Sequence[str] = (),
     ) -> bool:
         if rule.approval_code != approval_code:
             return False
         if "*" not in rule.edition_scope and edition_id not in rule.edition_scope:
             return False
-        prov_match = "*" in rule.provinces or province in rule.provinces
+        # 保守并集口径：未知/偏远产区借用规则时，禁推按借用带全部省份并集命中，
+        # 任一借用省份被禁即视为命中，杜绝跨区禁推品种被误放入借用种植区。
+        prov_match = (
+            "*" in rule.provinces
+            or province in rule.provinces
+            or any(extra in rule.provinces for extra in shield_provinces)
+        )
         zone_match = "*" in rule.zones or thermal_zone in rule.zones
         return prov_match and zone_match
 
@@ -197,12 +204,15 @@ class WithdrawalGuardEngine:
         province: str,
         thermal_zone: str,
         suggested_replacement: str | None = None,
+        shield_provinces: Sequence[str] = (),
     ) -> VarietyShieldVerdict:
         """对单个品种收集全部命中规则，按显式优先级降序裁决（杜绝按列表顺序覆盖，）。"""
         matched = [
             rule
             for rule in self._rules
-            if self._rule_matches_context(rule, edition_id, variety.approval_code, province, thermal_zone)
+            if self._rule_matches_context(
+                rule, edition_id, variety.approval_code, province, thermal_zone, shield_provinces
+            )
         ]
         matched.extend(
             self._collect_synthetic_catalog_rules(variety, edition_id, province, thermal_zone)
@@ -242,6 +252,7 @@ class WithdrawalGuardEngine:
         thermal_zone: str,
         resolutions: Sequence[AliasResolutionResult] = (),
         relevant_codes: Sequence[str] | None = None,
+        shield_provinces: Sequence[str] = (),
     ) -> ShieldAssessment:
         """批量评审候选品种，产出放行列表、禁推阻断单与空命中安全评测指标。"""
         variety_map = snapshot.variety_by_code()
@@ -250,6 +261,7 @@ class WithdrawalGuardEngine:
             for res in resolutions
             if res.approval_code and res.resolved_replacement_name
         }
+        conservative = bool(shield_provinces)
 
         seen: set[str] = set()
         verdicts: list[VarietyShieldVerdict] = []
@@ -267,6 +279,7 @@ class WithdrawalGuardEngine:
                 province=province,
                 thermal_zone=thermal_zone,
                 suggested_replacement=replacement_hint.get(code),
+                shield_provinces=shield_provinces,
             )
             verdicts.append(verdict)
             if verdict.is_blocked:
@@ -293,6 +306,14 @@ class WithdrawalGuardEngine:
         else:
             advisory = "候选品种全部通过当前审定目录合规与跨区种植校验。"
 
+        enforcement_mode = "STANDARD"
+        if conservative:
+            enforcement_mode = "CONSERVATIVE_BORROWED_ZONE"
+            advisory += (
+                "（未知/偏远产区借用邻近主产区规则：禁推已按借用积温带全部省份并集保守执行，"
+                "放行结果须经县级农技推广站人工复核后方可推广。）"
+            )
+
         return ShieldAssessment(
             edition_id=snapshot.edition_id,
             province=province,
@@ -303,4 +324,5 @@ class WithdrawalGuardEngine:
             all_verdicts=tuple(verdicts),
             eval_metrics=metrics,
             advisory_message=advisory,
+            enforcement_mode=enforcement_mode,
         )

@@ -15,12 +15,13 @@ from agri_seed_query.crop_variety_equivalents.contracts import AliasResolutionRe
 from agri_seed_query.dialect_token_mapper.contracts import NormalizedQueryView
 
 from .contracts import (
+    IssuedReceipt,
     ReceiptLedgerStats,
     ReceiptQueryFilter,
     ReceiptVerdictStatus,
     SeedRewriteReceipt,
 )
-from .ledger_store import ReceiptLedgerStore, make_receipt_id
+from .ledger_store import ReceiptLedgerStore, make_idempotency_key, make_receipt_id
 
 
 class SeedRewriteReceiptService:
@@ -30,7 +31,7 @@ class SeedRewriteReceiptService:
         self._store = store
         self._ledger = ReceiptLedgerStore(store)
 
-    def issue_and_record_receipt(
+    def _compose_receipt(
         self,
         query_id: str,
         query_view: NormalizedQueryView,
@@ -39,9 +40,9 @@ class SeedRewriteReceiptService:
         routing: ClimateRoutingDecision,
         shield: ShieldAssessment,
         expansion: QueryExpansionPlan,
-        span_evidence: Sequence[dict[str, Any]] = (),
+        span_evidence: Sequence[dict[str, Any]],
     ) -> SeedRewriteReceipt:
-        """根据各模块契约结果确定最终处置状态并持久化台账凭证。"""
+        """根据各模块契约结果确定最终处置状态并合成待落账凭证。"""
         has_cycle = any(item.cycle_detected for item in resolutions)
         tags: list[str] = [f"edition:{snapshot.edition_id}", f"zone:{routing.resolved_zone_id}"]
 
@@ -70,6 +71,12 @@ class SeedRewriteReceiptService:
         if shield.warning_verdicts:
             tags.append("trial_warning")
 
+        province_resolution = dict(routing.province_resolution)
+        if province_resolution.get("zone_borrowed"):
+            tags.append("borrowed_zone_conservative")
+        elif province_resolution.get("match_method") in {"alias", "fuzzy"}:
+            tags.append("province_normalized")
+
         created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         receipt_id = make_receipt_id(
             query_id=query_id,
@@ -80,7 +87,7 @@ class SeedRewriteReceiptService:
             created_at=created_at,
         )
 
-        receipt = SeedRewriteReceipt(
+        return SeedRewriteReceipt(
             receipt_id=receipt_id,
             query_id=query_id,
             raw_query=query_view.raw_query,
@@ -98,11 +105,73 @@ class SeedRewriteReceiptService:
             blocking_notice=blocking_notice,
             created_at=created_at,
             audit_tags=tuple(tags),
+            province_resolution=province_resolution,
         )
-        return self._ledger.save_receipt(receipt)
+
+    def issue_or_replay(
+        self,
+        query_id: str,
+        query_view: NormalizedQueryView,
+        snapshot: CatalogEditionSnapshot,
+        resolutions: Sequence[AliasResolutionResult],
+        routing: ClimateRoutingDecision,
+        shield: ShieldAssessment,
+        expansion: QueryExpansionPlan,
+        span_evidence: Sequence[dict[str, Any]] = (),
+    ) -> IssuedReceipt:
+        """签发凭证：同单号同内容跨秒重试返回已存凭证（幂等重放），不重复落账。"""
+        receipt = self._compose_receipt(
+            query_id=query_id,
+            query_view=query_view,
+            snapshot=snapshot,
+            resolutions=resolutions,
+            routing=routing,
+            shield=shield,
+            expansion=expansion,
+            span_evidence=span_evidence,
+        )
+        idempotency_key = make_idempotency_key(
+            query_id=query_id,
+            raw_query=query_view.raw_query,
+            province=routing.province,
+            thermal_zone=routing.resolved_zone_id,
+            edition_fingerprint=snapshot.config_fingerprint,
+        )
+        stored, inserted = self._ledger.save_receipt(receipt, idempotency_key)
+        return IssuedReceipt(receipt=stored, replayed=not inserted)
+
+    def issue_and_record_receipt(
+        self,
+        query_id: str,
+        query_view: NormalizedQueryView,
+        snapshot: CatalogEditionSnapshot,
+        resolutions: Sequence[AliasResolutionResult],
+        routing: ClimateRoutingDecision,
+        shield: ShieldAssessment,
+        expansion: QueryExpansionPlan,
+        span_evidence: Sequence[dict[str, Any]] = (),
+    ) -> SeedRewriteReceipt:
+        """根据各模块契约结果确定最终处置状态并持久化台账凭证。"""
+        return self.issue_or_replay(
+            query_id=query_id,
+            query_view=query_view,
+            snapshot=snapshot,
+            resolutions=resolutions,
+            routing=routing,
+            shield=shield,
+            expansion=expansion,
+            span_evidence=span_evidence,
+        ).receipt
 
     def get_receipt(self, receipt_id: str) -> SeedRewriteReceipt | None:
         return self._ledger.get_receipt(receipt_id)
+
+    def get_receipt_view(self, receipt_id: str) -> dict[str, Any] | None:
+        """按凭证编号回查并附加目录回退/隔离失效标注。"""
+        found = self._ledger.get_receipt(receipt_id)
+        if found is None:
+            return None
+        return self._ledger.annotate_receipt_views([found])[0]
 
     def list_receipts(
         self,
@@ -118,6 +187,23 @@ class SeedRewriteReceiptService:
             limit=limit,
         )
         return self._ledger.query_receipts(flt)
+
+    def list_receipt_views(
+        self,
+        edition_id: str | None = None,
+        province: str | None = None,
+        verdict_status: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """检索台账并为每条凭证附加目录回退/隔离失效标注。"""
+        return self._ledger.annotate_receipt_views(
+            self.list_receipts(
+                edition_id=edition_id,
+                province=province,
+                verdict_status=verdict_status,
+                limit=limit,
+            )
+        )
 
     def ledger_stats(self) -> ReceiptLedgerStats:
         return self._ledger.compute_stats()

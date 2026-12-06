@@ -20,6 +20,26 @@
     "TRIAL_ONLY_WARNING": 30,
     "APPROVED_ALLOW": 10
   },
+  "province_resolution": {
+    "fallback_zone_id": "HUANGHUAI_SUMMER",
+    "max_fuzzy_distance": 1,
+    "province_aliases": {
+      "内蒙": "内蒙古",
+      "藏区": "西藏"
+    },
+    "remote_province_zone_map": {
+      "西藏": "NORTHWEST_IRRIGATED",
+      "青海": "NORTHWEST_IRRIGATED",
+      "山西": "HUANGHUAI_SUMMER",
+      "北京": "HUANGHUAI_SUMMER",
+      "天津": "HUANGHUAI_SUMMER",
+      "上海": "YANGTZE_DOUBLE",
+      "福建": "SOUTH_TROPICAL",
+      "台湾": "SOUTH_TROPICAL",
+      "香港": "SOUTH_TROPICAL",
+      "澳门": "SOUTH_TROPICAL"
+    }
+  },
   "thermal_zones": {
     "NORTHEAST_COLD": {
       "label": "东北早熟冷凉春播区",

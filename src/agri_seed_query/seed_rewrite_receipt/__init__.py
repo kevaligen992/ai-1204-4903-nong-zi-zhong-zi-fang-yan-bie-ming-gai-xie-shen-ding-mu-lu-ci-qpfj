@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .contracts import (
+    IssuedReceipt,
     ReceiptLedgerStats,
     ReceiptQueryFilter,
     ReceiptVerdictStatus,
@@ -11,6 +12,7 @@ from .contracts import (
 from .service import SeedRewriteReceiptService
 
 __all__ = [
+    "IssuedReceipt",
     "ReceiptLedgerStats",
     "ReceiptQueryFilter",
     "ReceiptVerdictStatus",

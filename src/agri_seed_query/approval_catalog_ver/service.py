@@ -78,6 +78,10 @@ class ApprovalCatalogService:
         """列出所有审定目录版本元数据。"""
         return self._registry.list_editions()
 
+    def get_edition_states(self, edition_ids: list[str] | tuple[str, ...]) -> dict[str, str]:
+        """批量查询版本生命周期状态（ACTIVE/ROLLED_BACK/QUARANTINED 等）。"""
+        return self._registry.get_edition_states(edition_ids)
+
     @staticmethod
     def preview_fingerprint(payload: dict[str, Any]) -> str:
         """离线预计算目录载荷的标准 SHA-256 指纹。"""

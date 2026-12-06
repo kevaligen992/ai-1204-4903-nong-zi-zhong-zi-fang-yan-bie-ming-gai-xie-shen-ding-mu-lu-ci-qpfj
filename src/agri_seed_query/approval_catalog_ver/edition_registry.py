@@ -197,11 +197,13 @@ class CatalogEditionRegistry:
         now = _utc_now_iso()
         with self._store.connect() as conn:
             target = conn.execute(
-                "SELECT edition_seq, config_fingerprint FROM catalog_editions WHERE edition_id = ?",
+                "SELECT edition_seq, config_fingerprint, state FROM catalog_editions WHERE edition_id = ?",
                 (edition_id,),
             ).fetchone()
             if target is None:
                 raise KeyError(f"未找到审定目录版本：{edition_id}")
+            if str(target["state"]) == EditionState.QUARANTINED.value:
+                raise ValueError(f"审定目录 {edition_id} 已被隔离（QUARANTINED），禁止重新激活")
             target_seq = int(target["edition_seq"])
             target_fp = str(target["config_fingerprint"])
 
@@ -285,8 +287,44 @@ class CatalogEditionRegistry:
         )
 
     def rollback_to_edition(self, edition_id: str) -> EditionActivationReceipt:
-        """回滚主生效目录到指定历史版本并清空灰度配置。"""
+        """回滚主生效目录到指定历史版本并清空灰度配置。
+
+        回退时被替换下线的 ACTIVE/CANARY 版本显式标记为 ROLLED_BACK，
+        供存证回查入口将其历史凭证显式标注为失效。
+        """
+        with self._store.connect() as conn:
+            prior_rows = conn.execute(
+                "SELECT edition_id FROM catalog_editions WHERE state IN ('ACTIVE', 'CANARY')"
+            ).fetchall()
+        prior_ids = [str(row["edition_id"]) for row in prior_rows]
+
         receipt = self.activate_edition(edition_id, canary_ratio=1.0)
+
+        now = _utc_now_iso()
+        demoted: list[str] = []
+        with self._store.connect() as conn:
+            for prior_id in prior_ids:
+                if prior_id == edition_id:
+                    continue
+                conn.execute(
+                    "UPDATE catalog_editions SET state = ? WHERE edition_id = ?",
+                    (EditionState.ROLLED_BACK.value, prior_id),
+                )
+                demoted.append(prior_id)
+            conn.execute(
+                """
+                INSERT INTO catalog_audit_events (edition_id, action, fingerprint, detail, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    edition_id,
+                    "ROLLBACK",
+                    receipt.active_fingerprint,
+                    f"回滚至 {edition_id}，下线并标记 ROLLED_BACK：{','.join(demoted) or '无'}",
+                    now,
+                ),
+            )
+
         return EditionActivationReceipt(
             action="ROLLBACK",
             active_edition_id=receipt.active_edition_id,
@@ -297,6 +335,18 @@ class CatalogEditionRegistry:
             verified=receipt.verified,
             notes=(f"已安全回滚审定目录至 {edition_id}",),
         )
+
+    def get_edition_states(self, edition_ids: list[str] | tuple[str, ...]) -> dict[str, str]:
+        """批量查询版本当前生命周期状态，供存证回查标注失效口径。"""
+        if not edition_ids:
+            return {}
+        placeholders = ",".join("?" for _ in edition_ids)
+        with self._store.connect() as conn:
+            rows = conn.execute(
+                f"SELECT edition_id, state FROM catalog_editions WHERE edition_id IN ({placeholders})",
+                tuple(str(e) for e in edition_ids),
+            ).fetchall()
+        return {str(row["edition_id"]): str(row["state"]) for row in rows}
 
     def load_snapshot(self, edition_id: str) -> CatalogEditionSnapshot:
         """按版本 ID 加载不可变快照，并在加载时二次验证配置指纹。"""

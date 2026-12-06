@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("--query", required=True, help="农户原始方言搜索词")
     p_rw.add_argument("--province", required=True, help="所在省份")
     p_rw.add_argument("--zone", default=None, help="显式积温带代码")
-    p_rw.add_argument("--query-id", default="Q-CLI", help="查询跟踪编号")
+    p_rw.add_argument("--query-id", default=None, help="查询跟踪单号（缺省自动生成唯一单号）")
 
     p_rc = subparsers.add_parser("receipts", help="检索已落盘的改写与阻断凭证台账")
     p_rc.add_argument("--edition-id", default=None, help="按审定版本过滤")
@@ -175,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_query=args.query,
             province=args.province,
             thermal_zone=args.zone,
-            query_id=args.query_id,
+            query_id=args.query_id or f"Q-CLI-{uuid.uuid4().hex[:12].upper()}",
         )
     elif args.command == "receipts":
         runtime = SeedQueryRuntime(db_path=args.db_path)
@@ -187,15 +188,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             output = {"exported": export_info}
         else:
-            receipts = runtime.receipt_service.list_receipts(
-                edition_id=args.edition_id,
-                province=args.province,
-                verdict_status=args.status,
-                limit=args.limit,
-            )
             output = {
                 "stats": runtime.receipt_service.ledger_stats().to_dict(),
-                "receipts": [r.to_dict() for r in receipts],
+                "receipts": runtime.receipt_service.list_receipt_views(
+                    edition_id=args.edition_id,
+                    province=args.province,
+                    verdict_status=args.status,
+                    limit=args.limit,
+                ),
             }
     else:
         parser.error(f"未知子命令：{args.command}")

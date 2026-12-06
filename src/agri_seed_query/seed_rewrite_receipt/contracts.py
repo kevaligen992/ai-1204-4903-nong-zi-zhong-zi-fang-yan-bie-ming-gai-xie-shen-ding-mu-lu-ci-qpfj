@@ -65,6 +65,7 @@ class SeedRewriteReceipt:
     blocking_notice: str
     created_at: str
     audit_tags: tuple[str, ...] = field(default_factory=tuple)
+    province_resolution: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,4 +86,22 @@ class SeedRewriteReceipt:
             "blocking_notice": self.blocking_notice,
             "created_at": self.created_at,
             "audit_tags": list(self.audit_tags),
+            "province_resolution": dict(self.province_resolution),
         }
+
+
+@dataclass(frozen=True)
+class IssuedReceipt:
+    """凭证签发结果：新落账或同单号幂等重放（返回已存凭证，不重复落账）。
+
+    属性访问代理至内层凭证，保持既有调用方契约不变。
+    """
+
+    receipt: SeedRewriteReceipt
+    replayed: bool = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.receipt, name)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.receipt.to_dict()

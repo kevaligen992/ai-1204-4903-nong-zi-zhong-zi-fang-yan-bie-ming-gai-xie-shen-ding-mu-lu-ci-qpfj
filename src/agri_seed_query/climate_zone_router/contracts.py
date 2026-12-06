@@ -16,6 +16,46 @@ class RoutingStatus(str, Enum):
     OOD_REJECTED_UNKNOWN_QUERY = "OOD_REJECTED_UNKNOWN_QUERY"
 
 
+class ProvinceMatchMethod(str, Enum):
+    """来单省份规范化与积温带匹配路径（判别依据分类）。"""
+
+    EXACT = "exact"
+    ALIAS = "alias"
+    FUZZY = "fuzzy"
+    REMOTE_MAPPED = "remote_mapped"
+    UNKNOWN_BORROWED = "unknown_borrowed"
+
+
+@dataclass(frozen=True)
+class ProvinceResolution:
+    """来单省份裁定结果：规范化、积温带来源与未知产区保守处置口径。"""
+
+    raw_province: str
+    normalized_province: str
+    match_method: ProvinceMatchMethod
+    matched_configured: bool
+    zone_id: str
+    zone_source: str
+    zone_borrowed: bool
+    conservative_shield: bool
+    shield_provinces: tuple[str, ...]
+    basis: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "raw_province": self.raw_province,
+            "normalized_province": self.normalized_province,
+            "match_method": self.match_method.value,
+            "matched_configured": self.matched_configured,
+            "zone_id": self.zone_id,
+            "zone_source": self.zone_source,
+            "zone_borrowed": self.zone_borrowed,
+            "conservative_shield": self.conservative_shield,
+            "shield_provinces": list(self.shield_provinces),
+            "basis": self.basis,
+        }
+
+
 @dataclass(frozen=True)
 class ThermalZoneSpec:
     """农艺积温带参数定义。"""
@@ -69,6 +109,7 @@ class ClimateRoutingDecision:
     max_gdd_gap_c: float
     ranked_candidates: tuple[CalibratedCandidateScore, ...] = field(default_factory=tuple)
     rejection_reasons: tuple[str, ...] = field(default_factory=tuple)
+    province_resolution: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,4 +123,5 @@ class ClimateRoutingDecision:
             "max_gdd_gap_c": round(self.max_gdd_gap_c, 2),
             "ranked_candidates": [c.to_dict() for c in self.ranked_candidates],
             "rejection_reasons": list(self.rejection_reasons),
+            "province_resolution": dict(self.province_resolution),
         }

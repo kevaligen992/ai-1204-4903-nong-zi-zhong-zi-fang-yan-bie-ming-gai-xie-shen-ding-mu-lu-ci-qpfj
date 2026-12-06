@@ -5,6 +5,8 @@ from __future__ import annotations
 from .contracts import (
     CalibratedCandidateScore,
     ClimateRoutingDecision,
+    ProvinceMatchMethod,
+    ProvinceResolution,
     RoutingStatus,
     ThermalZoneSpec,
 )
@@ -14,6 +16,8 @@ __all__ = [
     "CalibratedCandidateScore",
     "ClimateRoutingDecision",
     "ClimateZoneRouterService",
+    "ProvinceMatchMethod",
+    "ProvinceResolution",
     "RoutingStatus",
     "ThermalZoneSpec",
 ]
